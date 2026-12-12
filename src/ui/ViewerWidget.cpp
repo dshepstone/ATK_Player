@@ -21,6 +21,7 @@
 #include <QPainterPath>
 #include <QResizeEvent>
 #include <QTabletEvent>
+#include <QTimerEvent>
 #include <QWheelEvent>
 #include <QtMath>
 
@@ -29,6 +30,11 @@
 #include <utility>
 
 namespace atk::ui {
+
+namespace {
+// Faster than a 120 Hz display refreshes, so pacing adds no visible delay.
+constexpr int kStrokePaintIntervalMs = 7;
+} // namespace
 
 ViewerWidget::ViewerWidget(QWidget* parent)
     : QWidget(parent)
@@ -316,6 +322,10 @@ void ViewerWidget::paintEvent(QPaintEvent* event)
         painter.drawText(rect().adjusted(10, 8, -10, -8), Qt::AlignTop | Qt::AlignRight,
                          tr("FLIPPED H"));
     }
+    // Leave at least as long for pen input as the last repaint took, so input
+    // never queues up behind painting however heavy the brush.
+    if (m_strokePaintTimer.isActive())
+        m_strokePaintTimer.start(std::max(kStrokePaintIntervalMs, int(paintTimer.elapsed())), Qt::PreciseTimer, this);
     if (m_frame.isValid()) {
         qCDebug(log::ui) << "Viewer painted frame" << m_frame.frameIndex
                          << "in us" << paintTimer.nsecsElapsed() / 1000;
@@ -525,7 +535,7 @@ void ViewerWidget::setAnnotationFrame(const annotation::FrameAnnotation& frame)
     if (!m_textEdit || !m_textEdit->existing) m_hiddenItemId = 0;
     if (m_selectedItemId && !findItem(m_selectedItemId)) m_selectedItemId = 0;
     if (m_hiddenItemId != hiddenBefore || !(sameItems || appended)) ++m_annotationGeneration;
-    update();
+    updateWhileDrawing(rect()); // the eraser sends a new frame per pen sample
 }
 
 void ViewerWidget::setGhostFrames(qint64 centerFrame, const QVector<annotation::GhostFrame>& ghosts)
@@ -1103,11 +1113,12 @@ void ViewerWidget::continueStroke(const QPointF& position, float pressure, float
     }
     case Kind::Draw:
         if (m_stroke->builder) {
-            m_stroke->builder->addSample(n, pressure, tiltX, tiltY);
+            // A sample too close to the last one stores nothing: no new ink.
+            if (!m_stroke->builder->addSample(n, pressure, tiltX, tiltY)) return;
             // Repaint only around the newest ink (and where it was last
             // time, so a stabilised tail settles), not the whole picture.
             const QRect dirty = freehandDirtyRect();
-            update(dirty | m_lastStrokeDirty);
+            updateWhileDrawing(dirty | m_lastStrokeDirty);
             m_lastStrokeDirty = dirty;
             return;
         } else if (m_stroke->item.points.size() == 2) {
@@ -1116,7 +1127,7 @@ void ViewerWidget::continueStroke(const QPointF& position, float pressure, float
         }
         break;
     }
-    update();
+    updateWhileDrawing(rect());
 }
 
 void ViewerWidget::finishStroke()
@@ -1472,7 +1483,39 @@ void ViewerWidget::setHoverPosition(std::optional<QPointF> position)
     QRect dirty;
     if (previous) dirty |= brushCursorRect(*previous);
     if (position) dirty |= brushCursorRect(*position);
-    if (!dirty.isEmpty()) update(dirty);
+    if (!dirty.isEmpty()) updateWhileDrawing(dirty);
+}
+
+void ViewerWidget::updateWhileDrawing(const QRect& dirty)
+{
+    // A tablet reports 200 or more samples a second. Repainting for each one
+    // falls behind as soon as a repaint outlasts the gap between samples (a big
+    // soft brush on a 4K display), and the ink then trails further and further
+    // behind the pen. Every sample still goes into the stroke at once.
+    if (!m_stroke) {
+        update(dirty);
+        return;
+    }
+    if (m_strokePaintTimer.isActive()) {
+        m_pendingStrokeDirty += dirty;
+        return;
+    }
+    update(dirty);
+    m_strokePaintTimer.start(kStrokePaintIntervalMs, Qt::PreciseTimer, this);
+}
+
+void ViewerWidget::timerEvent(QTimerEvent* event)
+{
+    if (event->timerId() != m_strokePaintTimer.timerId()) {
+        QWidget::timerEvent(event);
+        return;
+    }
+    if (m_pendingStrokeDirty.isEmpty()) {
+        m_strokePaintTimer.stop(); // the pen is resting or lifted
+        return;
+    }
+    update(m_pendingStrokeDirty);
+    m_pendingStrokeDirty = {};
 }
 
 QRect ViewerWidget::brushCursorRect(const QPointF& position) const
@@ -1487,15 +1530,31 @@ QRect ViewerWidget::freehandDirtyRect() const
     if (!m_stroke || m_stroke->kind != ActiveStroke::Kind::Draw || !m_stroke->builder) return {};
     const QVector<annotation::StrokePoint>& points = m_stroke->builder->points();
     if (points.isEmpty()) return {};
-    // The smoothed curve can still bend over the last few samples.
-    const int first = std::max(0, int(points.size()) - 6);
+    // A new sample adds a segment and bends the one before it; nothing earlier
+    // changes. One more is included for margin. A wide brush is drawn through
+    // only some of its samples, so there the segments reach further back.
+    const qreal spacing = annotation::AnnotationRenderer::pathSpacing(m_transform.imageRect(), m_stroke->item);
+    const qreal reachBack = spacing > 2.0 ? 4.0 * spacing : 0.0;
     QRectF bounds;
-    for (int i = first; i < points.size(); ++i) {
+    qreal longest = spacing;
+    qreal travelled = 0.0;
+    QPointF previous;
+    for (int i = int(points.size()) - 1, used = 0; i >= 0 && (used < 4 || travelled < reachBack); --i, ++used) {
         const QPointF p = normalizedToWidget(QPointF(points[i].x, points[i].y));
         bounds = bounds.isNull() ? QRectF(p, QSizeF(0.01, 0.01)) : bounds.united(QRectF(p, QSizeF(0.01, 0.01)));
+        if (used > 0) {
+            const qreal gap = std::hypot(p.x() - previous.x(), p.y() - previous.y());
+            longest = std::max(longest, gap);
+            travelled += gap;
+        }
+        previous = p;
     }
-    // Generous: full brush diameter (stamp tips can be wider than round ones).
-    const qreal pad = std::max<qreal>(2.0, m_tool.sizePixels * widgetPixelsPerSourcePixel()) * 1.5 + 4.0;
+    // Every pixel here is drawn again on each pen move, so keep to what the ink
+    // can reach: its radius (a square stamp tip can turn, hence 1.42), plus how
+    // far the smoothed curve can swing outside its samples (its control points
+    // lie within a third of the longest gap).
+    const qreal radius = std::max<qreal>(0.5, 0.5 * m_tool.sizePixels * widgetPixelsPerSourcePixel());
+    const qreal pad = radius * 1.42 + longest / 3.0 + 3.0;
     return bounds.adjusted(-pad, -pad, pad, pad).toAlignedRect();
 }
 

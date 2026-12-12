@@ -52,6 +52,7 @@ private slots:
     void partialRepaintsMatchAFullRender_data();
     void partialRepaintsMatchAFullRender();
     void pressureWidensPen();
+    void wideBrushKeepsAQuickPress();
     void markerIsConstantWidthAndNeverDarkensWhereItCrossesItself();
     void sizeScalesWithImageResolution();
     void pencilGrainIsDeterministicPerSeed();
@@ -461,13 +462,17 @@ void TestAnnotationRenderer::partialRepaintsMatchAFullRender_data()
 {
     QTest::addColumn<int>("tool");
     QTest::addColumn<qreal>("dpr");
+    QTest::addColumn<qreal>("size");
+    // Wide enough to be drawn through only some of its samples.
+    QTest::newRow("wide brush") << int(AnnotationTool::Brush) << 2.0 << 0.4;
+    QTest::newRow("wide marker") << int(AnnotationTool::Marker) << 1.5 << 0.4;
     for (qreal dpr : {1.0, 1.5, 2.0}) {
         const QByteArray suffix = QByteArray::number(dpr);
-        QTest::newRow("pencil@" + suffix) << int(AnnotationTool::Pencil) << dpr;
-        QTest::newRow("brush@" + suffix) << int(AnnotationTool::Brush) << dpr;
-        QTest::newRow("pen@" + suffix) << int(AnnotationTool::Pen) << dpr;
-        QTest::newRow("marker@" + suffix) << int(AnnotationTool::Marker) << dpr;
-        QTest::newRow("stamp@" + suffix) << int(AnnotationTool::Stamp) << dpr;
+        QTest::newRow("pencil@" + suffix) << int(AnnotationTool::Pencil) << dpr << 0.06;
+        QTest::newRow("brush@" + suffix) << int(AnnotationTool::Brush) << dpr << 0.06;
+        QTest::newRow("pen@" + suffix) << int(AnnotationTool::Pen) << dpr << 0.06;
+        QTest::newRow("marker@" + suffix) << int(AnnotationTool::Marker) << dpr << 0.06;
+        QTest::newRow("stamp@" + suffix) << int(AnnotationTool::Stamp) << dpr << 0.06;
     }
 }
 
@@ -478,11 +483,12 @@ void TestAnnotationRenderer::partialRepaintsMatchAFullRender()
 {
     QFETCH(int, tool);
     QFETCH(qreal, dpr);
+    QFETCH(qreal, size);
     AnnotationItem item;
     item.id = 1;
     item.tool = AnnotationTool(tool);
     item.color = QColor(20, 40, 200);
-    item.size = 0.06;
+    item.size = size;
     item.textureSeed = 7;
     if (item.tool == AnnotationTool::Stamp) {
         BrushTipRegistry::instance().add(squareRingTip(QStringLiteral("ring-partial"), 0.3));
@@ -528,6 +534,22 @@ void TestAnnotationRenderer::partialRepaintsMatchAFullRender()
     // the same with or without the renderer skipping far-away segments.
     const int tolerance = item.tool == AnnotationTool::Stamp ? 4 : 2;
     QVERIFY2(worst <= tolerance, qPrintable(QStringLiteral("largest channel difference %1").arg(worst)));
+}
+
+/// Wide brushes are drawn through only some of their samples. A press that comes
+/// and goes while the pen barely moves must still leave its full-width mark.
+void TestAnnotationRenderer::wideBrushKeepsAQuickPress()
+{
+    AnnotationItem item;
+    item.tool = AnnotationTool::Pen;
+    item.color = QColor(255, 0, 0);
+    item.size = 0.5; // 100 px of a 200 px tall image
+    // Samples 1 px apart, far closer than the spacing a brush this wide uses.
+    item.points = {{0.500f, 0.5f, 0.1f, 0, 0}, {0.505f, 0.5f, 1.0f, 0, 0}, {0.510f, 0.5f, 0.1f, 0, 0}};
+    QImage image = blank(200, 200);
+    AnnotationRenderer::renderOnto(image, frameWith(item));
+    const int height = columnCoverage(image, 101);
+    QVERIFY2(height >= 96, qPrintable(QStringLiteral("mark is only %1 px tall").arg(height)));
 }
 
 QTEST_MAIN(TestAnnotationRenderer)

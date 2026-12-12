@@ -59,7 +59,13 @@ public:
         QPointF position;
         qreal pressure = 1.0;
     };
-    static QVector<PathSample> smoothedPath(const QRectF& imageRect, const AnnotationItem& item);
+    /// Samples are about pathSpacing() apart: 2 px, or an eighth of the radius
+    /// for wide brushes.
+    static qreal pathSpacing(const QRectF& imageRect, const AnnotationItem& item);
+    /// With `area`, stretches that stay outside it are left as straight chords
+    /// (also outside it), for callers that only draw inside it.
+    static QVector<PathSample> smoothedPath(const QRectF& imageRect, const AnnotationItem& item,
+                                            const QRectF& area = {});
 
     /// Text layout shared by painting, hit-testing and the in-place editor, so
     /// what is typed lines up with what is drawn. Point text keeps its lines as

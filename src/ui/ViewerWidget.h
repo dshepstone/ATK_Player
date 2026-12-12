@@ -7,8 +7,10 @@
 #include "media/VideoFrame.h"
 #include "ui/ViewerTransform.h"
 
+#include <QBasicTimer>
 #include <QElapsedTimer>
 #include <QImage>
+#include <QRegion>
 #include <QWidget>
 
 #include <memory>
@@ -216,6 +218,7 @@ protected:
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void tabletEvent(QTabletEvent* event) override;
     void leaveEvent(QEvent* event) override;
+    void timerEvent(QTimerEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     bool eventFilter(QObject* watched, QEvent* event) override;
 
@@ -297,6 +300,9 @@ private:
     QRect brushCursorRect(const QPointF& position) const;
     /// Widget area the newest part of a freehand stroke occupies.
     QRect freehandDirtyRect() const;
+    /// update(dirty), at most once per few milliseconds while a stroke, erase
+    /// or drag is in progress; areas arriving in between are repainted together.
+    void updateWhileDrawing(const QRect& dirty);
 
     media::VideoFrame m_frame;
     State m_state = State::Empty;
@@ -372,6 +378,9 @@ private:
     bool m_pictureCacheSmooth = false;
     QRgb m_pictureCacheBackground = 0;
     QRect m_lastStrokeDirty; // repainted again on the next move
+    // Paces repaints while a stroke is being drawn (see updateWhileDrawing).
+    QBasicTimer m_strokePaintTimer;
+    QRegion m_pendingStrokeDirty;
 };
 
 } // namespace atk::ui
