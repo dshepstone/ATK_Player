@@ -509,8 +509,10 @@ QVector<AnnotationRenderer::PathSample> AnnotationRenderer::smoothedPath(const Q
     QVector<PathSample> raw;
     raw.reserve(item.points.size());
     // Samples packed much closer than a wide brush's own size do not change its
-    // outline but each costs a full-width shape to draw. Choosing them walks
+    // outline but each costs a full-width shape to draw. One whose pressure has
+    // moved on does change it, however close, and is kept. Choosing them walks
     // from the start, so adding to a stroke never changes the earlier choices.
+    constexpr qreal kPressureStep = 0.04;
     const qreal spacing = pathSpacing(imageRect, item);
     const bool thin = spacing > 2.0;
     qreal travelled = 0.0;
@@ -519,7 +521,9 @@ QVector<AnnotationRenderer::PathSample> AnnotationRenderer::smoothedPath(const Q
         const QPointF p = toPainter(imageRect, item.points[i]);
         if (i > 0) travelled += std::hypot(p.x() - previous.x(), p.y() - previous.y());
         previous = p;
-        if (thin && i > 0 && i + 1 < item.points.size() && travelled < spacing) continue;
+        if (thin && i > 0 && i + 1 < item.points.size() && travelled < spacing
+            && std::abs(qreal(item.points[i].pressure) - raw.constLast().pressure) < kPressureStep)
+            continue;
         raw.append({p, qreal(item.points[i].pressure)});
         travelled = 0.0;
     }

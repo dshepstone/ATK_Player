@@ -52,6 +52,7 @@ private slots:
     void partialRepaintsMatchAFullRender_data();
     void partialRepaintsMatchAFullRender();
     void pressureWidensPen();
+    void wideBrushKeepsAQuickPress();
     void markerIsConstantWidthAndNeverDarkensWhereItCrossesItself();
     void sizeScalesWithImageResolution();
     void pencilGrainIsDeterministicPerSeed();
@@ -533,6 +534,22 @@ void TestAnnotationRenderer::partialRepaintsMatchAFullRender()
     // the same with or without the renderer skipping far-away segments.
     const int tolerance = item.tool == AnnotationTool::Stamp ? 4 : 2;
     QVERIFY2(worst <= tolerance, qPrintable(QStringLiteral("largest channel difference %1").arg(worst)));
+}
+
+/// Wide brushes are drawn through only some of their samples. A press that comes
+/// and goes while the pen barely moves must still leave its full-width mark.
+void TestAnnotationRenderer::wideBrushKeepsAQuickPress()
+{
+    AnnotationItem item;
+    item.tool = AnnotationTool::Pen;
+    item.color = QColor(255, 0, 0);
+    item.size = 0.5; // 100 px of a 200 px tall image
+    // Samples 1 px apart, far closer than the spacing a brush this wide uses.
+    item.points = {{0.500f, 0.5f, 0.1f, 0, 0}, {0.505f, 0.5f, 1.0f, 0, 0}, {0.510f, 0.5f, 0.1f, 0, 0}};
+    QImage image = blank(200, 200);
+    AnnotationRenderer::renderOnto(image, frameWith(item));
+    const int height = columnCoverage(image, 101);
+    QVERIFY2(height >= 96, qPrintable(QStringLiteral("mark is only %1 px tall").arg(height)));
 }
 
 QTEST_MAIN(TestAnnotationRenderer)
