@@ -157,6 +157,22 @@ QRect layerRect(const QPainter& painter, QRectF bounds, qreal dpr)
     return rect;
 }
 
+/// The part of the painter's space its device covers. combinedTransform() maps
+/// to device pixels, high-DPI scale included, but a widget reports its size in
+/// logical pixels (an image in real ones). Mixing the two cuts live strokes off
+/// partway across the viewer on a scaled display: halfway at 200%.
+QRectF visibleArea(const QPainter& painter, const QRectF& bounds)
+{
+    const QPaintDevice* device = painter.device();
+    if (!device) return bounds;
+    bool invertible = false;
+    const QTransform inverse = painter.combinedTransform().inverted(&invertible);
+    if (!invertible) return bounds;
+    const qreal scale = device->devType() == QInternal::Widget ? device->devicePixelRatioF() : 1.0;
+    const QRectF deviceRect(0, 0, device->width() * scale, device->height() * scale);
+    return bounds.intersected(inverse.mapRect(deviceRect).adjusted(-2, -2, 2, 2));
+}
+
 void paintFreehand(QPainter& painter, const QRectF& rect, const AnnotationItem& item)
 {
     if (item.tool == AnnotationTool::Stamp) {
@@ -174,8 +190,7 @@ void paintFreehand(QPainter& painter, const QRectF& rect, const AnnotationItem& 
         return;
     }
     const BrushShape shape = brushShape(item.tool);
-    const QVector<AnnotationRenderer::PathSample> path = AnnotationRenderer::smoothedPath(rect, item);
-    if (path.isEmpty()) return;
+    if (item.points.isEmpty()) return;
     // Layer covering the stroke, in device pixels so strokes stay crisp on
     // high-DPI displays.
     QRectF bounds = AnnotationRenderer::itemBounds(rect, item).adjusted(-2, -2, 2, 2);
@@ -184,18 +199,18 @@ void paintFreehand(QPainter& painter, const QRectF& rect, const AnnotationItem& 
         dpr = std::max<qreal>(1.0, device->devicePixelRatioF());
         // Only the visible part needs a layer: at high zoom a stroke can be far
         // larger than the screen.
-        bool invertible = false;
-        const QTransform inverse = painter.combinedTransform().inverted(&invertible);
-        if (invertible) {
-            const QRectF deviceRect(0, 0, device->width(), device->height());
-            bounds = bounds.intersected(inverse.mapRect(deviceRect).adjusted(-2, -2, 2, 2));
-        }
+        bounds = visibleArea(painter, bounds);
     }
     const QRect clipped = layerRect(painter, bounds, dpr);
     if (clipped.isEmpty()) return;
     const QSize layerSize(std::max(1, qCeil(clipped.width() * dpr)), std::max(1, qCeil(clipped.height() * dpr)));
     // Hard cap so a pathological transform can never allocate gigabytes.
     if (qint64(layerSize.width()) * layerSize.height() > 64LL * 1024 * 1024) return;
+    // While drawing, the layer is only the few pixels being repainted, but the
+    // stroke can be thousands of samples long: smooth only what reaches it.
+    const qreal reach = AnnotationRenderer::baseRadius(rect, item) + 4.0;
+    const QVector<AnnotationRenderer::PathSample> path =
+        AnnotationRenderer::smoothedPath(rect, item, QRectF(clipped).adjusted(-reach, -reach, reach, reach));
 
     QImage layer(layerSize, QImage::Format_ARGB32_Premultiplied);
     layer.setDevicePixelRatio(dpr);
@@ -209,9 +224,8 @@ void paintFreehand(QPainter& painter, const QRectF& rect, const AnnotationItem& 
 
         auto radiusAt = [&](qreal p) { return AnnotationRenderer::inkRadius(rect, item, p); };
         auto alphaAt = [&](qreal p) { return mix(shape.minOpacity, 1.0, p); };
-        // While drawing, the layer is only the few pixels being repainted, but
-        // the stroke can be thousands of segments long. Segments that cannot
-        // touch the layer change none of its pixels, so skip building them.
+        // Segments that cannot touch the layer change none of its pixels, so
+        // skip building them.
         const QRectF layerBounds = QRectF(clipped).adjusted(-2, -2, 2, 2);
         auto reaches = [&](const QPointF& a, const QPointF& b, qreal radius) {
             return QRectF(a, b).normalized().adjusted(-radius, -radius, radius, radius).intersects(layerBounds);
@@ -287,9 +301,7 @@ void paintStamp(QPainter& painter, const QRectF& rect, const AnnotationItem& ite
     qreal dpr = 1.0;
     if (QPaintDevice* device = painter.device()) {
         dpr = std::max<qreal>(1.0, device->devicePixelRatioF());
-        bool invertible = false;
-        const QTransform inverse = painter.combinedTransform().inverted(&invertible);
-        if (invertible) bounds = bounds.intersected(inverse.mapRect(QRectF(0, 0, device->width(), device->height())).adjusted(-2, -2, 2, 2));
+        bounds = visibleArea(painter, bounds);
     }
     const QRect clipped = layerRect(painter, bounds, dpr);
     if (clipped.isEmpty()) return;
@@ -310,8 +322,16 @@ void paintStamp(QPainter& painter, const QRectF& rect, const AnnotationItem& ite
         lp.setRenderHint(QPainter::SmoothPixmapTransform, true);
         lp.translate(-clipped.topLeft());
         const QRectF layerBounds = QRectF(clipped).adjusted(-2, -2, 2, 2);
+        // inkRadius() at each dab, without working out the brush's base size
+        // again: a long stroke has many thousands of dabs.
+        const qreal fullRadius = AnnotationRenderer::baseRadius(rect, item);
+        const BrushShape shape = brushShape(item.tool);
+        auto radiusAt = [&](qreal pressure) {
+            return shape.constantWidth ? fullRadius
+                                       : fullRadius * mix(shape.minWidth, 1.0, std::clamp(pressure, 0.0, 1.0));
+        };
         auto stampAt = [&](const QPointF& at, qreal pressure) {
-            const qreal diameter = 2.0 * AnnotationRenderer::inkRadius(rect, item, pressure);
+            const qreal diameter = 2.0 * radiusAt(pressure);
             // A dab is at most `diameter` across however it is rotated; one
             // that misses the layer changes nothing, so skip drawing it.
             if (!QRectF(at - QPointF(diameter, diameter), QSizeF(2 * diameter, 2 * diameter)).intersects(layerBounds))
@@ -335,7 +355,7 @@ void paintStamp(QPainter& painter, const QRectF& rect, const AnnotationItem& ite
             for (;;) {
                 const qreal t = travelled / std::max(length, 1e-9);
                 const qreal pressure = mix(path[i - 1].pressure, path[i].pressure, std::clamp(t, 0.0, 1.0));
-                const qreal step = std::max(0.5, tip.spacing * 2.0 * AnnotationRenderer::inkRadius(rect, item, pressure));
+                const qreal step = std::max(0.5, tip.spacing * 2.0 * radiusAt(pressure));
                 if (travelled + (step - carried) > length) {
                     carried += length - travelled;
                     break;
@@ -477,12 +497,32 @@ qreal AnnotationRenderer::baseRadius(const QRectF& imageRect, const AnnotationIt
     return std::max<qreal>(0.5, 0.5 * item.size * imageRect.height());
 }
 
+qreal AnnotationRenderer::pathSpacing(const QRectF& imageRect, const AnnotationItem& item)
+{
+    return std::max<qreal>(2.0, baseRadius(imageRect, item) / 8.0);
+}
+
 QVector<AnnotationRenderer::PathSample> AnnotationRenderer::smoothedPath(const QRectF& imageRect,
-                                                                         const AnnotationItem& item)
+                                                                         const AnnotationItem& item,
+                                                                         const QRectF& area)
 {
     QVector<PathSample> raw;
     raw.reserve(item.points.size());
-    for (const StrokePoint& p : item.points) raw.append({toPainter(imageRect, p), qreal(p.pressure)});
+    // Samples packed much closer than a wide brush's own size do not change its
+    // outline but each costs a full-width shape to draw. Choosing them walks
+    // from the start, so adding to a stroke never changes the earlier choices.
+    const qreal spacing = pathSpacing(imageRect, item);
+    const bool thin = spacing > 2.0;
+    qreal travelled = 0.0;
+    QPointF previous;
+    for (qsizetype i = 0; i < item.points.size(); ++i) {
+        const QPointF p = toPainter(imageRect, item.points[i]);
+        if (i > 0) travelled += std::hypot(p.x() - previous.x(), p.y() - previous.y());
+        previous = p;
+        if (thin && i > 0 && i + 1 < item.points.size() && travelled < spacing) continue;
+        raw.append({p, qreal(item.points[i].pressure)});
+        travelled = 0.0;
+    }
     if (raw.size() < 3) return raw;
 
     QVector<PathSample> out;
@@ -494,8 +534,18 @@ QVector<AnnotationRenderer::PathSample> AnnotationRenderer::smoothedPath(const Q
         const QPointF p2 = raw[i + 1].position;
         const QPointF p3 = raw[std::min<int>(int(raw.size()) - 1, i + 2)].position;
         const qreal length = std::hypot(p2.x() - p1.x(), p2.y() - p1.y());
-        // About one sample per 2 px keeps curves round without bloating.
-        const int steps = std::clamp(int(length / 2.0), 1, 16);
+        // About one sample per 2 px (more for wide brushes) keeps curves round
+        // without bloating.
+        int steps = std::clamp(thin ? qCeil(length / spacing) : int(length / spacing), 1, 16);
+        if (steps > 1 && !area.isNull()) {
+            // The curve stays within the hull of its ends and control points,
+            // so if that misses the area, so do the curve and its chord.
+            const QPointF c1 = p1 + (p2 - p0) / 6.0;
+            const QPointF c2 = p2 - (p3 - p1) / 6.0;
+            const auto [minX, maxX] = std::minmax({p1.x(), p2.x(), c1.x(), c2.x()});
+            const auto [minY, maxY] = std::minmax({p1.y(), p2.y(), c1.y(), c2.y()});
+            if (maxX < area.left() || minX > area.right() || maxY < area.top() || minY > area.bottom()) steps = 1;
+        }
         for (int s = 1; s <= steps; ++s) {
             const qreal t = qreal(s) / steps;
             out.append({catmullRom(p0, p1, p2, p3, t), mix(raw[i].pressure, raw[i + 1].pressure, t)});

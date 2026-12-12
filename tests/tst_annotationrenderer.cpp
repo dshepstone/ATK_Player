@@ -461,13 +461,17 @@ void TestAnnotationRenderer::partialRepaintsMatchAFullRender_data()
 {
     QTest::addColumn<int>("tool");
     QTest::addColumn<qreal>("dpr");
+    QTest::addColumn<qreal>("size");
+    // Wide enough to be drawn through only some of its samples.
+    QTest::newRow("wide brush") << int(AnnotationTool::Brush) << 2.0 << 0.4;
+    QTest::newRow("wide marker") << int(AnnotationTool::Marker) << 1.5 << 0.4;
     for (qreal dpr : {1.0, 1.5, 2.0}) {
         const QByteArray suffix = QByteArray::number(dpr);
-        QTest::newRow("pencil@" + suffix) << int(AnnotationTool::Pencil) << dpr;
-        QTest::newRow("brush@" + suffix) << int(AnnotationTool::Brush) << dpr;
-        QTest::newRow("pen@" + suffix) << int(AnnotationTool::Pen) << dpr;
-        QTest::newRow("marker@" + suffix) << int(AnnotationTool::Marker) << dpr;
-        QTest::newRow("stamp@" + suffix) << int(AnnotationTool::Stamp) << dpr;
+        QTest::newRow("pencil@" + suffix) << int(AnnotationTool::Pencil) << dpr << 0.06;
+        QTest::newRow("brush@" + suffix) << int(AnnotationTool::Brush) << dpr << 0.06;
+        QTest::newRow("pen@" + suffix) << int(AnnotationTool::Pen) << dpr << 0.06;
+        QTest::newRow("marker@" + suffix) << int(AnnotationTool::Marker) << dpr << 0.06;
+        QTest::newRow("stamp@" + suffix) << int(AnnotationTool::Stamp) << dpr << 0.06;
     }
 }
 
@@ -478,11 +482,12 @@ void TestAnnotationRenderer::partialRepaintsMatchAFullRender()
 {
     QFETCH(int, tool);
     QFETCH(qreal, dpr);
+    QFETCH(qreal, size);
     AnnotationItem item;
     item.id = 1;
     item.tool = AnnotationTool(tool);
     item.color = QColor(20, 40, 200);
-    item.size = 0.06;
+    item.size = size;
     item.textureSeed = 7;
     if (item.tool == AnnotationTool::Stamp) {
         BrushTipRegistry::instance().add(squareRingTip(QStringLiteral("ring-partial"), 0.3));

@@ -1,10 +1,12 @@
 #include "annotation/AnnotationRenderer.h"
 #include "annotation/AnnotationStore.h"
 #include "annotation/AnnotationTypes.h"
+#include "annotation/BrushTip.h"
 #include "media/VideoFrame.h"
 #include "ui/ViewerWidget.h"
 
 #include <QApplication>
+#include <QElapsedTimer>
 #include <QPointingDevice>
 #include <QSignalSpy>
 #include <QTabletEvent>
@@ -140,6 +142,9 @@ private slots:
     void addedStrokesExtendTheCacheExactly();
     void tracingPaperWashesThePictureButNotTheDrawings();
     void ghostsPaintTintedAndFadedUnderTheFrame();
+    void liveInkShowsAcrossTheWholePicture_data();
+    void liveInkShowsAcrossTheWholePicture();
+    void fastPenSamplesShareRepaints();
 };
 
 void TestAnnotationViewer::mouseStrokeOutsideAnnotateModeDoesNothing()
@@ -1103,6 +1108,95 @@ void TestAnnotationViewer::scrubbingReusesDrawnFramesAndDrawsQuickly()
     f.viewer.forgetRecentDrawings();
     f.viewer.setAnnotationFrame({});
     QCOMPARE(show(second), full);
+}
+
+void TestAnnotationViewer::liveInkShowsAcrossTheWholePicture_data()
+{
+    QTest::addColumn<int>("tool");
+    QTest::newRow("pen") << int(AnnotationTool::Pen);
+    QTest::newRow("pencil") << int(AnnotationTool::Pencil);
+    QTest::newRow("brush") << int(AnnotationTool::Brush);
+    QTest::newRow("marker") << int(AnnotationTool::Marker);
+    QTest::newRow("stamp") << int(AnnotationTool::Stamp);
+}
+
+/// On a scaled display the stroke being drawn used to stop partway across the
+/// viewer (halfway at 200%) and appear only once the pen lifted. CTest runs
+/// this suite at 200% as well (tst_annotationviewer_hidpi), where it matters.
+void TestAnnotationViewer::liveInkShowsAcrossTheWholePicture()
+{
+    QFETCH(int, tool);
+    annotation::BrushTip tip;
+    tip.id = QStringLiteral("live-ink-tip");
+    tip.mask = QImage(16, 16, QImage::Format_Grayscale8);
+    tip.mask.fill(255);
+    tip.spacing = 0.1;
+    annotation::BrushTipRegistry::instance().add(tip);
+
+    Fixture f;
+    annotation::AnnotationToolSettings settings;
+    settings.tool = AnnotationTool(tool);
+    settings.color = Qt::red;
+    settings.sizePixels = 8;
+    settings.usePressure = false;
+    settings.brushTipId = tip.id;
+    f.viewer.setAnnotationTool(settings);
+    f.viewer.setAnnotateMode(true);
+    auto pen = makeStylus(QPointingDevice::PointerType::Pen);
+
+    // Corner to corner, and still down: only live ink is on show.
+    QVERIFY(sendTablet(&f.viewer, pen.get(), QEvent::TabletPress, f.at(0.05, 0.05), 1.0));
+    for (int i = 1; i <= 90; ++i)
+        QVERIFY(sendTablet(&f.viewer, pen.get(), QEvent::TabletMove, f.at(0.05 + 0.01 * i, 0.05 + 0.01 * i), 1.0));
+    QVERIFY(f.viewer.isDrawing());
+    const QImage shown = f.viewer.grab().toImage();
+    const qreal dpr = shown.devicePixelRatio();
+    for (int percent = 10; percent <= 90; percent += 10) {
+        const QPoint spot = (QPointF(f.at(percent / 100.0, percent / 100.0)) * dpr).toPoint();
+        QVERIFY2(qRed(shown.pixel(spot)) > 60, qPrintable(QStringLiteral("no live ink at %1%").arg(percent)));
+    }
+}
+
+/// Pen samples arrive faster than a heavy brush can be repainted. They must
+/// share repaints, or the ink falls further behind the pen the longer the
+/// stroke -- and the last of them must still reach the screen on its own.
+void TestAnnotationViewer::fastPenSamplesShareRepaints()
+{
+    struct PaintCounter : QObject {
+        int paints = 0;
+        bool eventFilter(QObject*, QEvent* event) override
+        {
+            if (event->type() == QEvent::Paint) ++paints;
+            return false;
+        }
+    } counter;
+    Fixture f;
+    f.viewer.setAnnotateMode(true);
+    auto pen = makeStylus(QPointingDevice::PointerType::Pen);
+    QVERIFY(sendTablet(&f.viewer, pen.get(), QEvent::TabletPress, f.at(0.1, 0.5), 0.5));
+    QCoreApplication::processEvents();
+    f.viewer.installEventFilter(&counter);
+
+    QElapsedTimer clock;
+    clock.start();
+    constexpr int kSamples = 400;
+    for (int i = 1; i <= kSamples; ++i) {
+        sendTablet(&f.viewer, pen.get(), QEvent::TabletMove, f.at(0.1 + 0.8 * i / kSamples, 0.5), 0.5);
+        QCoreApplication::processEvents();
+    }
+    // At most one per pacing interval, plus the first; a slow machine gets more time.
+    const int allowed = int(clock.elapsed() / 5) + 3;
+    QVERIFY2(counter.paints <= allowed,
+             qPrintable(QStringLiteral("%1 repaints, %2 allowed").arg(counter.paints).arg(allowed)));
+    QVERIFY(counter.paints > 0);
+
+    // One more pair with no event after it: the second is held back, then painted.
+    QTest::qWait(60);
+    sendTablet(&f.viewer, pen.get(), QEvent::TabletMove, f.at(0.92, 0.5), 0.5);
+    QCoreApplication::processEvents();
+    const int before = counter.paints;
+    sendTablet(&f.viewer, pen.get(), QEvent::TabletMove, f.at(0.95, 0.5), 0.5);
+    QTRY_VERIFY(counter.paints > before);
 }
 
 QTEST_MAIN(TestAnnotationViewer)

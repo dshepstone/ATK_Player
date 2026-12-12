@@ -161,6 +161,15 @@ foreach(test_source IN LISTS ATK_TEST_SOURCES ATK_FFMPEG_TEST_SOURCES ATK_UI_TES
     endif()
 endforeach()
 
+# The viewer again at 200% display scaling, as on a 4K pen display: painting on
+# a widget there mixes logical and device pixels, which 100% never shows.
+add_test(NAME tst_annotationviewer_hidpi COMMAND tst_annotationviewer)
+set_tests_properties(tst_annotationviewer_hidpi PROPERTIES ENVIRONMENT "QT_SCALE_FACTOR=2")
+if(WIN32)
+    set_tests_properties(tst_annotationviewer_hidpi PROPERTIES
+        ENVIRONMENT_MODIFICATION "${test_path_entries}")
+endif()
+
 find_package(Python3 COMPONENTS Interpreter REQUIRED)
 add_test(NAME tst_python_client
     COMMAND ${Python3_EXECUTABLE} -m unittest discover -s tests -v)
